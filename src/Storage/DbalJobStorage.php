@@ -89,7 +89,6 @@ final class DbalJobStorage implements JobStorageInterface
     public function claim(?string $type, DateTimeImmutable $now, DateTimeImmutable $leaseUntil): ?ClaimedJob
     {
         $lease = $this->leaseTime($now, $leaseUntil);
-        $this->assertAutocommit();
         [$ready, $params] = $this->readyJobs($type, $now, 1);
         $token = bin2hex(random_bytes(16));
         $platform = $this->connection->getDatabasePlatform();
@@ -113,14 +112,14 @@ final class DbalJobStorage implements JobStorageInterface
 
     public function complete(ClaimedJob $job, DateTimeImmutable $now, bool $delete): bool
     {
-        $this->assertAutocommit();
+        [$owned, $ownedParams] = $this->owned($job);
         [$sql, $params] = $delete
             ? ["DELETE FROM {$this->table()}", []]
             : ["UPDATE {$this->table()} SET status = 'completed', error = NULL, claim_token = NULL, "
                 . 'lease_until = NULL, finished_at = ?', [$this->mapper->format($now)]];
         return $this->retrying(fn(): int => (int) $this->connection->executeStatement(
-            $sql . $this->owned(),
-            [...$params, $job->id, $job->token],
+            $sql . $owned,
+            [...$params, ...$ownedParams],
         )) > 0;
     }
 
@@ -147,9 +146,9 @@ final class DbalJobStorage implements JobStorageInterface
     public function renew(ClaimedJob $job, DateTimeImmutable $now, DateTimeImmutable $leaseUntil): bool
     {
         $lease = $this->leaseTime($now, $leaseUntil);
-        $this->assertAutocommit();
-        $owned = $this->owned() . ' AND lease_until > ?';
-        $params = [$job->id, $job->token, $this->mapper->format($now)];
+        [$owned, $params] = $this->owned($job);
+        $owned .= ' AND lease_until > ?';
+        $params[] = $this->mapper->format($now);
         return $this->retrying(function () use ($owned, $lease, $params): bool {
             $updated = $this->connection->executeStatement(
                 "UPDATE {$this->table()} SET lease_until = CASE WHEN lease_until < ? THEN ? ELSE lease_until END"
@@ -164,7 +163,6 @@ final class DbalJobStorage implements JobStorageInterface
 
     public function expiredLeases(DateTimeImmutable $now, int $limit): array
     {
-        $this->assertAutocommit();
         $rows = $this->retrying(fn() => $this->connection->fetchAllAssociative(
             'SELECT ' . self::CLAIM_COLUMNS . " FROM {$this->table()} "
             . "WHERE status = 'in_progress' AND lease_until <= ? ORDER BY lease_until, id LIMIT " . max(0, $limit),
@@ -175,7 +173,6 @@ final class DbalJobStorage implements JobStorageInterface
 
     public function expirePending(DateTimeImmutable $now, string $error): int
     {
-        $this->assertAutocommit();
         $time = $this->mapper->format($now);
         return $this->retrying(fn(): int => (int) $this->connection->executeStatement(
             "UPDATE {$this->table()} SET status = 'expired', error = ?, finished_at = ? "
@@ -211,8 +208,8 @@ final class DbalJobStorage implements JobStorageInterface
         $sql = 'SELECT ' . self::RECORD_COLUMNS . " FROM {$this->table()} WHERE status = 'failed'";
         $params = [];
         if ($type !== null) {
-            $sql .= ' AND ' . $this->exactMatch('type');
-            $params[] = $type;
+            [$match, $params] = $this->exactMatch('type', $type);
+            $sql .= " AND {$match}";
         }
         return $this->records($sql . ' ORDER BY id DESC LIMIT ' . max(0, $limit), $params);
     }
@@ -226,8 +223,8 @@ final class DbalJobStorage implements JobStorageInterface
         $sql = "SELECT status, COUNT(*) AS count FROM {$this->table()}";
         $params = [];
         if ($type !== null) {
-            $sql .= ' WHERE ' . $this->exactMatch('type');
-            $params[] = $type;
+            [$match, $params] = $this->exactMatch('type', $type);
+            $sql .= " WHERE {$match}";
         }
         foreach ($this->connection->fetchAllAssociative($sql . ' GROUP BY status', $params) as $row) {
             $status = $row['status'] ?? null;
@@ -241,7 +238,6 @@ final class DbalJobStorage implements JobStorageInterface
 
     public function prune(DateTimeImmutable $finishedBefore, array $statuses): int
     {
-        $this->assertAutocommit();
         $filter = 'status IN (' . implode(', ', array_fill(0, count($statuses), '?')) . ') AND finished_at < ?';
         $params = [...array_map(static fn(JobStatus $status): string => $status->value, $statuses),
             $this->mapper->format($finishedBefore)];
@@ -272,8 +268,9 @@ final class DbalJobStorage implements JobStorageInterface
             . 'AND (expires_at IS NULL OR expires_at > ?) AND attempts < max_attempts';
         $params = [$time, $time];
         if ($type !== null) {
-            $sql .= ' AND ' . $this->exactMatch('type');
-            $params[] = $type;
+            [$match, $typeParams] = $this->exactMatch('type', $type);
+            $sql .= " AND {$match}";
+            array_push($params, ...$typeParams);
         }
         return [$sql . ' ORDER BY scheduled_at, id LIMIT ' . max(0, $limit), $params];
     }
@@ -310,18 +307,26 @@ final class DbalJobStorage implements JobStorageInterface
         return $this->mapper->format($leaseUntil);
     }
 
-    private function owned(): string
+    /** @return array{string, list<int|string>} */
+    private function owned(ClaimedJob $job): array
     {
-        return " WHERE id = ? AND status = 'in_progress' AND " . $this->exactMatch('claim_token');
+        [$token, $params] = $this->exactMatch('claim_token', $job->token);
+        return [" WHERE id = ? AND status = 'in_progress' AND {$token}", [$job->id, ...$params]];
     }
 
-    /** @param 'type'|'claim_token' $column */
-    private function exactMatch(string $column): string
+    /**
+     * @param 'type'|'claim_token' $column
+     * @return array{string, list<string>}
+     */
+    private function exactMatch(string $column, string $value): array
     {
-        // MySQL's default collation ignores case, accents and sometimes trailing spaces.
-        return $this->connection->getDatabasePlatform() instanceof AbstractMySQLPlatform
-            ? "{$column} = CAST(? AS BINARY)"
-            : "{$column} = ?";
+        if (!$this->connection->getDatabasePlatform() instanceof AbstractMySQLPlatform) {
+            return ["{$column} = ?", [$value]];
+        }
+        // MySQL's default collation ignores case, accents and sometimes trailing spaces. The binary
+        // comparison makes the match exact; the collated one keeps the column's index usable for order.
+        // Casting the column, not only the value, stops the optimizer from merging the two equalities.
+        return ["{$column} = ? AND CAST({$column} AS BINARY) = CAST(? AS BINARY)", [$value, $value]];
     }
 
     private function release(
@@ -340,16 +345,15 @@ final class DbalJobStorage implements JobStorageInterface
         if ($finished === ($runAt !== null)) {
             throw new InvalidArgumentException('Exactly the pending state requires a next run time.');
         }
-        $this->assertAutocommit();
+        [$owned, $ownedParams] = $this->owned($job);
         $sql = "UPDATE {$this->table()} SET status = ?, error = ?, scheduled_at = COALESCE(?, scheduled_at), "
-            . 'finished_at = ?, claim_token = NULL, lease_until = NULL' . $this->owned();
+            . 'finished_at = ?, claim_token = NULL, lease_until = NULL' . $owned;
         $params = [
             $status->value,
             $error,
             $runAt === null ? null : $this->mapper->format($runAt),
             $finished ? $this->mapper->format($now) : null,
-            $job->id,
-            $job->token,
+            ...$ownedParams,
         ];
         if ($reclaim) {
             // Reclaim only the exact expired lease we read. A concurrent renewal wins.
@@ -361,8 +365,8 @@ final class DbalJobStorage implements JobStorageInterface
 
     /**
      * Repeat a statement the database aborted for a transient lock conflict (deadlock, lock wait
-     * timeout, busy SQLite). Only for consumer operations: they run in autocommit, and repeating
-     * a token-guarded transition cannot apply it twice.
+     * timeout, busy SQLite). Only for consumer operations: they must run in autocommit, which this
+     * enforces, and repeating a token-guarded transition cannot apply it twice.
      *
      * @template T
      * @param callable(): T $operation
@@ -370,6 +374,7 @@ final class DbalJobStorage implements JobStorageInterface
      */
     private function retrying(callable $operation): mixed
     {
+        $this->assertAutocommit();
         for ($try = 1;; ++$try) {
             try {
                 return $operation();

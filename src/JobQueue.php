@@ -303,7 +303,7 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
             $this->fail($job, 'Lease expired before execution started');
             return;
         }
-        if ($job->expiresAt !== null && $now >= $job->expiresAt) {
+        if (self::deadlineReached($job, $now)) {
             $this->fail($job, self::DEADLINE_PASSED);
             return;
         }
@@ -323,7 +323,7 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
      */
     private function outcome(ClaimedJob $job, DateTimeImmutable $now): array
     {
-        if ($job->expiresAt !== null && $job->expiresAt <= $now) {
+        if (self::deadlineReached($job, $now)) {
             return [JobStatus::Expired, null];
         }
         if ($job->attempt >= $job->retryPolicy->maxAttempts) {
@@ -331,10 +331,15 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
         }
         $runAt = self::afterSeconds($now, $job->retryPolicy->backoffSeconds($job->attempt));
         // A retry due at or after the deadline could never run.
-        if ($job->expiresAt !== null && $runAt >= $job->expiresAt) {
+        if (self::deadlineReached($job, $runAt)) {
             return [JobStatus::Expired, null];
         }
         return [JobStatus::Pending, $runAt];
+    }
+
+    private static function deadlineReached(ClaimedJob $job, DateTimeImmutable $at): bool
+    {
+        return $job->expiresAt !== null && $at >= $job->expiresAt;
     }
 
     /** Elapsed seconds at storage precision, independent of the clock's local time changes. */
