@@ -13,6 +13,8 @@ Schema::install($connection, 'queue'); // a table of your own name
 
 Give [`DbalJobStorage`](/api/storage#dbaljobstorage) the same table name as `install()`.
 
+An up-to-date table requires only metadata reads. On MySQL and MariaDB, run `install()` outside application transactions. If the table or indexes need changes, the method requires autocommit and throws `RuntimeException` before issuing DDL that would commit your transaction.
+
 ## Columns
 
 | Column | Holds |

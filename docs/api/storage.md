@@ -39,7 +39,7 @@ Creates the table if it is missing, then creates missing indexes and rebuilds th
 
 **Throws:**
 - `InvalidArgumentException` — an invalid table name, or on PostgreSQL one too long for distinct index names
-- `RuntimeException` — an unsupported platform, or an outdated table that needs `migrate()`
+- `RuntimeException` — an unsupported platform, an outdated table that needs `migrate()`, or a required MySQL or MariaDB schema change inside a transaction or with autocommit disabled
 
 ### migrate()
 

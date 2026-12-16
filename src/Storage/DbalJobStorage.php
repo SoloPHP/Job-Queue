@@ -117,10 +117,7 @@ final class DbalJobStorage implements JobStorageInterface
             ? ["DELETE FROM {$this->table()}", []]
             : ["UPDATE {$this->table()} SET status = 'completed', error = NULL, claim_token = NULL, "
                 . 'lease_until = NULL, finished_at = ?', [$this->mapper->format($now)]];
-        return $this->retrying(fn(): int => (int) $this->connection->executeStatement(
-            $sql . $owned,
-            [...$params, ...$ownedParams],
-        )) > 0;
+        return $this->executeWithRetry($sql . $owned, [...$params, ...$ownedParams]) > 0;
     }
 
     public function fail(
@@ -174,11 +171,11 @@ final class DbalJobStorage implements JobStorageInterface
     public function expirePending(DateTimeImmutable $now, string $error): int
     {
         $time = $this->mapper->format($now);
-        return $this->retrying(fn(): int => (int) $this->connection->executeStatement(
+        return $this->executeWithRetry(
             "UPDATE {$this->table()} SET status = 'expired', error = ?, finished_at = ? "
             . "WHERE status = 'pending' AND expires_at <= ?",
             [$error, $time, $time],
-        ));
+        );
     }
 
     public function retry(int $id, DateTimeImmutable $now, ?DateTimeImmutable $expiresAt): bool
@@ -205,32 +202,20 @@ final class DbalJobStorage implements JobStorageInterface
 
     public function failed(int $limit, ?string $type): array
     {
-        $sql = 'SELECT ' . self::RECORD_COLUMNS . " FROM {$this->table()} WHERE status = 'failed'";
-        $params = [];
-        if ($type !== null) {
-            [$match, $params] = $this->exactMatch('type', $type);
-            $sql .= " AND {$match}";
-        }
+        [$filter, $params] = $this->typeFilter($type);
+        $sql = 'SELECT ' . self::RECORD_COLUMNS . " FROM {$this->table()} WHERE status = 'failed'{$filter}";
         return $this->records($sql . ' ORDER BY id DESC LIMIT ' . max(0, $limit), $params);
     }
 
     public function countByStatus(?string $type): array
     {
+        [$filter, $params] = $this->typeFilter($type, 'WHERE');
+        $sql = "SELECT status, COUNT(*) FROM {$this->table()}{$filter} GROUP BY status";
+        $counts = $this->connection->fetchAllKeyValue($sql, $params);
         $stats = [];
         foreach (JobStatus::cases() as $status) {
-            $stats[$status->value] = 0;
-        }
-        $sql = "SELECT status, COUNT(*) AS count FROM {$this->table()}";
-        $params = [];
-        if ($type !== null) {
-            [$match, $params] = $this->exactMatch('type', $type);
-            $sql .= " WHERE {$match}";
-        }
-        foreach ($this->connection->fetchAllAssociative($sql . ' GROUP BY status', $params) as $row) {
-            $status = $row['status'] ?? null;
-            if (is_string($status) && isset($stats[$status])) {
-                $stats[$status] = $this->mapper->integer($row, 'count');
-            }
+            $key = $status->value;
+            $stats[$key] = isset($counts[$key]) ? $this->mapper->integer($counts, $key) : 0;
         }
         /** @var array{pending: int, in_progress: int, completed: int, failed: int, expired: int} $stats */
         return $stats;
@@ -251,11 +236,11 @@ final class DbalJobStorage implements JobStorageInterface
             if ($ids === []) {
                 break;
             }
-            $deleted += $this->retrying(fn(): int => (int) $this->connection->executeStatement(
+            $deleted += $this->executeWithRetry(
                 "DELETE FROM {$this->table()} WHERE id IN (" . implode(', ', array_fill(0, count($ids), '?'))
                 . ") AND {$filter}",
                 [...$ids, ...$params],
-            ));
+            );
         } while (count($ids) === self::PRUNE_BATCH);
         return $deleted;
     }
@@ -264,15 +249,11 @@ final class DbalJobStorage implements JobStorageInterface
     private function readyJobs(?string $type, DateTimeImmutable $now, int $limit): array
     {
         $time = $this->mapper->format($now);
+        [$filter, $params] = $this->typeFilter($type);
         $sql = "FROM {$this->table()} WHERE status = 'pending' AND scheduled_at <= ? "
-            . 'AND (expires_at IS NULL OR expires_at > ?) AND attempts < max_attempts';
-        $params = [$time, $time];
-        if ($type !== null) {
-            [$match, $typeParams] = $this->exactMatch('type', $type);
-            $sql .= " AND {$match}";
-            array_push($params, ...$typeParams);
-        }
-        return [$sql . ' ORDER BY scheduled_at, id LIMIT ' . max(0, $limit), $params];
+            . "AND (expires_at IS NULL OR expires_at > ?) AND attempts < max_attempts{$filter} "
+            . 'ORDER BY scheduled_at, id LIMIT ' . max(0, $limit);
+        return [$sql, [$time, $time, ...$params]];
     }
 
     /**
@@ -310,27 +291,29 @@ final class DbalJobStorage implements JobStorageInterface
     /** @return array{string, list<int|string>} */
     private function owned(ClaimedJob $job): array
     {
-        [$token, $params] = $this->exactMatch('claim_token', $job->token);
-        return [" WHERE id = ? AND status = 'in_progress' AND {$token}", [$job->id, ...$params]];
+        // The primary key locates the row. Tokens are ASCII hex and must match byte for byte.
+        $token = $this->connection->getDatabasePlatform() instanceof AbstractMySQLPlatform
+            ? 'CAST(claim_token AS BINARY)' : 'claim_token';
+        return [" WHERE id = ? AND status = 'in_progress' AND {$token} = ?", [$job->id, $job->token]];
     }
 
     /**
-     * @param 'type'|'claim_token' $column
+     * @param 'AND'|'WHERE' $prefix
      * @return array{string, list<string>}
      */
-    private function exactMatch(string $column, string $value): array
+    private function typeFilter(?string $type, string $prefix = 'AND'): array
     {
-        if (!$this->connection->getDatabasePlatform() instanceof AbstractMySQLPlatform) {
-            return ["{$column} = ?", [$value]];
+        if ($type === null) {
+            return ['', []];
         }
-        // MySQL's default collation ignores case, accents and sometimes trailing spaces. The binary
-        // comparison makes the match exact; the collated one keeps the column's index usable for order.
-        // Casting the column, not only the value, stops the optimizer from merging the two equalities.
-        // The value arrives in the connection charset: compare its bytes in the table's utf8mb4.
-        return [
-            "{$column} = ? AND CAST({$column} AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY)",
-            [$value, $value],
-        ];
+        $sql = " {$prefix} type = ?";
+        if (!$this->connection->getDatabasePlatform() instanceof AbstractMySQLPlatform) {
+            return [$sql, [$type]];
+        }
+        // Plain equality preserves index order. Cast the column so MySQL keeps the second,
+        // exact comparison, and convert the bound value from the connection charset first.
+        $sql .= ' AND CAST(type AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY)';
+        return [$sql, [$type, $type]];
     }
 
     private function release(
@@ -341,12 +324,10 @@ final class DbalJobStorage implements JobStorageInterface
         ?DateTimeImmutable $runAt,
         bool $reclaim,
     ): bool {
-        $finished = match ($status) {
-            JobStatus::Pending => false,
-            JobStatus::Failed, JobStatus::Expired => true,
-            default => throw new InvalidArgumentException("An attempt cannot be released as {$status->value}."),
-        };
-        if ($finished === ($runAt !== null)) {
+        if (!in_array($status, [JobStatus::Pending, JobStatus::Failed, JobStatus::Expired], true)) {
+            throw new InvalidArgumentException("An attempt cannot be released as {$status->value}.");
+        }
+        if (($status === JobStatus::Pending) !== ($runAt !== null)) {
             throw new InvalidArgumentException('Exactly the pending state requires a next run time.');
         }
         [$owned, $ownedParams] = $this->owned($job);
@@ -356,7 +337,7 @@ final class DbalJobStorage implements JobStorageInterface
             $status->value,
             $error,
             $runAt === null ? null : $this->mapper->format($runAt),
-            $finished ? $this->mapper->format($now) : null,
+            $runAt === null ? $this->mapper->format($now) : null,
             ...$ownedParams,
         ];
         if ($reclaim) {
@@ -364,7 +345,13 @@ final class DbalJobStorage implements JobStorageInterface
             $sql .= ' AND lease_until = ? AND lease_until <= ?';
             array_push($params, $this->mapper->format($job->leaseUntil), $this->mapper->format($now));
         }
-        return $this->retrying(fn(): int => (int) $this->connection->executeStatement($sql, $params)) > 0;
+        return $this->executeWithRetry($sql, $params) > 0;
+    }
+
+    /** @param list<mixed> $params */
+    private function executeWithRetry(string $sql, array $params): int
+    {
+        return $this->retrying(fn(): int => (int) $this->connection->executeStatement($sql, $params));
     }
 
     /**
@@ -378,7 +365,11 @@ final class DbalJobStorage implements JobStorageInterface
      */
     private function retrying(callable $operation): mixed
     {
-        $this->assertAutocommit();
+        if ($this->connection->isTransactionActive() || !$this->connection->isAutoCommit()) {
+            throw new RuntimeException(
+                'Queue consumers require a connection in autocommit without an active transaction.',
+            );
+        }
         for ($try = 1;; ++$try) {
             try {
                 return $operation();
@@ -388,15 +379,6 @@ final class DbalJobStorage implements JobStorageInterface
                 }
                 usleep(10_000 * $try);
             }
-        }
-    }
-
-    private function assertAutocommit(): void
-    {
-        if ($this->connection->isTransactionActive() || !$this->connection->isAutoCommit()) {
-            throw new RuntimeException(
-                'Queue consumers require a connection in autocommit without an active transaction.',
-            );
         }
     }
 
@@ -431,6 +413,10 @@ final class DbalJobStorage implements JobStorageInterface
      */
     private function records(string $sql, array $params): array
     {
-        return array_map($this->mapper->record(...), $this->connection->fetchAllAssociative($sql, $params));
+        $records = [];
+        foreach ($this->connection->iterateAssociative($sql, $params) as $row) {
+            $records[] = $this->mapper->record($row);
+        }
+        return $records;
     }
 }

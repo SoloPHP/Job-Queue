@@ -66,7 +66,7 @@ final readonly class JobRowMapper
         );
     }
 
-    /** @param array<string, mixed> $row */
+    /** @param array<array-key, mixed> $row */
     public function integer(array $row, string $key): int
     {
         if (!isset($row[$key]) || !is_numeric($row[$key])) {

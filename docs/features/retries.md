@@ -33,7 +33,7 @@ After a failed attempt the job waits `baseDelay`, then twice as long after each 
 | 3rd | `failed` | retry in 20 s |
 | 6th | — | `failed` |
 
-A zero `baseDelay` or `maxDelay` retries immediately. Delays count elapsed seconds even when the clock's timezone switches to or from daylight saving time.
+Delays count elapsed seconds across daylight saving changes. The queue rounds a positive delay up to the next whole second when needed. For example, a one-second delay starting at `12:00:00.950` makes the job ready at `12:00:02`. This rounded time also determines whether the retry fits before the deadline. A zero `baseDelay` or `maxDelay` retries immediately.
 
 ## After a Failure
 

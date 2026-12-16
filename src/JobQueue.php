@@ -6,7 +6,6 @@ namespace Solo\JobQueue;
 
 use DateTimeImmutable;
 use DateTimeInterface;
-use DateTimeZone;
 use InvalidArgumentException;
 use Psr\Clock\ClockInterface;
 use Psr\Log\LoggerInterface;
@@ -33,7 +32,6 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
     private const FINISHED = [JobStatus::Completed, JobStatus::Failed, JobStatus::Expired];
 
     private RetryPolicy $retry;
-    private ClockInterface $clock;
 
     public function __construct(
         private JobStorageInterface $storage,
@@ -43,18 +41,12 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
         private bool $deleteOnSuccess = false,
         private ?LoggerInterface $logger = null,
         private ?JobQueueListener $listener = null,
-        ?ClockInterface $clock = null,
+        private ?ClockInterface $clock = null,
     ) {
         if ($leaseDuration < 1) {
             throw new InvalidArgumentException('leaseDuration must be positive.');
         }
         $this->retry = $retry ?? new RetryPolicy();
-        $this->clock = $clock ?? new class implements ClockInterface {
-            public function now(): DateTimeImmutable
-            {
-                return new DateTimeImmutable('now', new DateTimeZone('UTC'));
-            }
-        };
     }
 
     public function push(
@@ -63,7 +55,7 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
         ?DateTimeImmutable $scheduledAt = null,
         ?DateTimeImmutable $expiresAt = null,
     ): int {
-        $now = $this->clock->now();
+        $now = $this->now();
         $type ??= self::DEFAULT_TYPE;
         $id = $this->storage->insert(
             $job::class,
@@ -74,7 +66,7 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
             $this->retry,
             $now,
         );
-        $this->log('info', 'Job queued', ['id' => $id, 'name' => $job::class, 'type' => $type]);
+        $this->logger?->log('info', 'Job queued', ['id' => $id, 'name' => $job::class, 'type' => $type]);
         return $id;
     }
 
@@ -89,7 +81,7 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
         ?DateTimeImmutable $scheduledAt = null,
         ?DateTimeImmutable $expiresAt = null,
     ): int {
-        $now = $this->clock->now();
+        $now = $this->now();
         $type ??= self::DEFAULT_TYPE;
         $total = 0;
         for ($offset = 0; $offset < count($jobs); $offset += self::PUSH_MANY_CHUNK) {
@@ -101,7 +93,7 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
             $total += $this->storage->insertMany($rows, $type, $scheduledAt ?? $now, $expiresAt, $this->retry, $now);
         }
         if ($total > 0) {
-            $this->log('info', 'Jobs queued', ['count' => $total, 'type' => $type]);
+            $this->logger?->log('info', 'Jobs queued', ['count' => $total, 'type' => $type]);
         }
         return $total;
     }
@@ -142,7 +134,7 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
      */
     public function maintain(): array
     {
-        $now = $this->clock->now();
+        $now = $this->now();
         $reclaimed = ['requeued' => 0, 'failed' => 0, 'expired' => 0];
         foreach ($this->storage->expiredLeases($now, self::RECLAIM_BATCH) as $job) {
             [$status, $runAt] = $this->outcome($job, $now);
@@ -155,27 +147,24 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
             }
         }
         if (array_sum($reclaimed) > 0) {
-            $this->log('warning', 'Reclaimed stuck jobs', $reclaimed);
+            $this->logger?->log('warning', 'Reclaimed stuck jobs', $reclaimed);
             $this->listener?->onReclaimed($reclaimed['requeued'], $reclaimed['failed'] + $reclaimed['expired']);
         }
 
         $expired = $this->storage->expirePending($now, self::DEADLINE_PASSED);
         if ($expired > 0) {
-            $this->log('warning', 'Pending jobs expired', ['count' => $expired]);
+            $this->logger?->log('warning', 'Pending jobs expired', ['count' => $expired]);
         }
 
-        return [
-            'requeued' => $reclaimed['requeued'],
-            'failed' => $reclaimed['failed'],
-            'expired' => $reclaimed['expired'] + $expired,
-        ];
+        $reclaimed['expired'] += $expired;
+        return $reclaimed;
     }
 
     /** Claim one job for manual execution. Complete, fail and renew require this claim's token. */
     public function claim(?string $type = null): ?ClaimedJob
     {
-        $now = $this->clock->now();
-        return $this->storage->claim($type, $now, $this->leaseDeadline($now));
+        $now = $this->now();
+        return $this->storage->claim($type, $now, self::afterSeconds($now, $this->leaseDuration));
     }
 
     /**
@@ -184,11 +173,11 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
      */
     public function complete(ClaimedJob $job): bool
     {
-        if (!$this->storage->complete($job, $this->clock->now(), $this->deleteOnSuccess)) {
-            $this->log('warning', 'Job ownership lost before completion', ['id' => $job->id]);
+        if (!$this->storage->complete($job, $this->now(), $this->deleteOnSuccess)) {
+            $this->logger?->log('warning', 'Job ownership lost before completion', ['id' => $job->id]);
             return false;
         }
-        $this->log('info', 'Job completed', ['id' => $job->id]);
+        $this->logger?->log('info', 'Job completed', ['id' => $job->id]);
         $this->listener?->onCompleted($job->id);
         return true;
     }
@@ -196,24 +185,23 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
     /** Same ownership rule as complete(). The retry follows the job's saved policy and deadline. */
     public function fail(ClaimedJob $job, Throwable|string $error): bool
     {
-        $now = $this->clock->now();
+        $now = $this->now();
         [$status, $runAt] = $this->outcome($job, $now);
         if (!$this->storage->fail($job, $status, $this->formatError($error), $now, $runAt)) {
-            $this->log('warning', 'Job ownership lost before failure', ['id' => $job->id]);
+            $this->logger?->log('warning', 'Job ownership lost before failure', ['id' => $job->id]);
             return false;
         }
         $permanent = $status !== JobStatus::Pending;
-        $context = [
-            'id' => $job->id,
-            'attempt' => $job->attempt,
-            'next_run' => $runAt?->format(DateTimeInterface::ATOM),
-        ];
-        $context += $error instanceof Throwable ? ['exception' => $error] : ['error' => $error];
-        $this->log($permanent ? 'error' : 'warning', match ($status) {
+        $this->logger?->log($permanent ? 'error' : 'warning', match ($status) {
             JobStatus::Expired => 'Job expired after failure',
             JobStatus::Failed => 'Job permanently failed',
             default => 'Job failed, will retry',
-        }, $context);
+        }, [
+            'id' => $job->id,
+            'attempt' => $job->attempt,
+            'next_run' => $runAt?->format(DateTimeInterface::ATOM),
+            ($error instanceof Throwable ? 'exception' : 'error') => $error,
+        ]);
         $this->listener?->onFailed($job->id, $error, $permanent);
         return true;
     }
@@ -224,8 +212,8 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
      */
     public function renew(ClaimedJob $job): ?ClaimedJob
     {
-        $now = $this->clock->now();
-        $leaseUntil = $this->leaseDeadline($now);
+        $now = $this->now();
+        $leaseUntil = self::afterSeconds($now, $this->leaseDuration);
         if (!$this->storage->renew($job, $now, $leaseUntil)) {
             return null;
         }
@@ -235,21 +223,21 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
     /** An expired job requires a new future deadline; attempts restart on an accepted retry. */
     public function retry(int $jobId, ?DateTimeImmutable $expiresAt = null): bool
     {
-        $now = $this->clock->now();
+        $now = $this->now();
         if ($expiresAt !== null && $expiresAt->getTimestamp() <= $now->getTimestamp()) {
             return false;
         }
         if (!$this->storage->retry($jobId, $now, $expiresAt)) {
             return false;
         }
-        $this->log('info', 'Job re-queued', ['id' => $jobId]);
+        $this->logger?->log('info', 'Job re-queued', ['id' => $jobId]);
         return true;
     }
 
     /** @return list<JobRecord> Ready jobs in claim order; an informational read that claims nothing. */
     public function getPendingJobs(int $limit = 10, ?string $type = null): array
     {
-        return $this->storage->pending($limit, $type, $this->clock->now());
+        return $this->storage->pending($limit, $type, $this->now());
     }
 
     /** @return list<JobRecord> Permanently failed jobs, newest first. */
@@ -282,7 +270,7 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
         }
         $deleted = $this->storage->prune($finishedBefore, $statuses);
         if ($deleted > 0) {
-            $this->log('info', 'Pruned finished jobs', ['count' => $deleted]);
+            $this->logger?->log('info', 'Pruned finished jobs', ['count' => $deleted]);
         }
         return $deleted;
     }
@@ -295,10 +283,10 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
             $this->fail($job, $e);
             return;
         }
-        $this->log('info', 'Running job', ['id' => $job->id, 'class' => $instance::class]);
+        $this->logger?->log('info', 'Running job', ['id' => $job->id, 'class' => $instance::class]);
         $this->listener?->onClaimed($job->id, $instance::class);
         // Decoding and observers can use up the lease or the time left to start the job.
-        $now = $this->clock->now();
+        $now = $this->now();
         if ($now >= $job->leaseUntil) {
             $this->fail($job, 'Lease expired before execution started');
             return;
@@ -342,16 +330,12 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
         return $job->expiresAt !== null && $at >= $job->expiresAt;
     }
 
-    /** Storage keeps whole seconds, so a fractional start rounds up: no lease is shorter than leaseDuration. */
-    private function leaseDeadline(DateTimeImmutable $now): DateTimeImmutable
-    {
-        $partialSecond = $now->format('u') === '000000' ? 0 : 1;
-        return self::afterSeconds($now, $this->leaseDuration + $partialSecond);
-    }
-
-    /** Elapsed seconds at storage precision, independent of the clock's local time changes. */
+    /** Round leases and positive delays up to storage precision. Zero backoff is due immediately. */
     private static function afterSeconds(DateTimeImmutable $now, int $seconds): DateTimeImmutable
     {
+        if ($seconds > 0 && $now->format('u') !== '000000') {
+            ++$seconds;
+        }
         return new DateTimeImmutable('@' . ($now->getTimestamp() + $seconds));
     }
 
@@ -364,10 +348,9 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
         return $payload;
     }
 
-    /** @param array<string, mixed> $context */
-    private function log(string $level, string $message, array $context = []): void
+    private function now(): DateTimeImmutable
     {
-        $this->logger?->log($level, $message, $context);
+        return $this->clock?->now() ?? new DateTimeImmutable('now UTC');
     }
 
     /** Valid UTF-8 without NUL bytes and of bounded size, so every supported database can store it. */

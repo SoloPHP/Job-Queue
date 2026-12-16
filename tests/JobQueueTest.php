@@ -198,6 +198,29 @@ final class JobQueueTest extends DatabaseTestCase
         $this->assertEquals($due, $this->storage->pending(1, null, $due)[0]->scheduledAt);
     }
 
+    public function testRetryWaitsTheFullDelayAndStillHonorsTheDeadline(): void
+    {
+        $this->clock = new FrozenClock(new DateTimeImmutable('2030-01-01 00:00:00.950 UTC'));
+        $queue = $this->queue(new RetryPolicy(baseDelay: 1));
+        $queue->push(new FailingJob('retry'));
+        $queue->push(new FailingJob('too late'), expiresAt: new DateTimeImmutable('2030-01-01 00:00:02 UTC'));
+        self::assertSame(2, $queue->processJobs());
+        self::assertSame(1, $queue->getStats()['expired']);
+        $this->clock->advance(1);
+        self::assertFalse($queue->processNext());
+        $this->clock->advance(1);
+        self::assertTrue($queue->processNext());
+    }
+
+    public function testZeroBackoffRemainsImmediateWithinASecond(): void
+    {
+        $this->clock = new FrozenClock(new DateTimeImmutable('2030-01-01 00:00:00.950 UTC'));
+        $queue = $this->queue(new RetryPolicy(maxAttempts: 2, baseDelay: 0));
+        $queue->push(new FailingJob('retry'));
+        self::assertSame(2, $queue->processJobs());
+        self::assertSame(1, $queue->getStats()['failed']);
+    }
+
     public function testRetryThatWouldMissTheDeadlineExpiresImmediately(): void
     {
         $listener = new RecordingListener();

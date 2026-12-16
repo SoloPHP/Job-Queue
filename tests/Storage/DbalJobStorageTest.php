@@ -19,6 +19,7 @@ use Solo\JobQueue\ClaimedJob;
 use Solo\JobQueue\JobStatus;
 use Solo\JobQueue\RetryPolicy;
 use Solo\JobQueue\Storage\DbalJobStorage;
+use Solo\JobQueue\Storage\Schema;
 use Solo\JobQueue\Tests\Support\DatabaseTestCase;
 use Solo\JobQueue\Tests\Support\SpyLogger;
 
@@ -86,13 +87,15 @@ final class DbalJobStorageTest extends DatabaseTestCase
         try {
             $storage = new DbalJobStorage($connection);
             $policy = new RetryPolicy(maxAttempts: 1);
-            $id = $storage->insert('TestJob', 'émail', '{}', self::at(0), null, $policy, self::at(0));
-            self::assertSame([$id], array_column($storage->pending(10, 'émail', self::at(0)), 'id'));
-            self::assertSame(1, $storage->countByStatus('émail')['pending']);
-            $job = $storage->claim('émail', self::at(0), self::at(60));
+            $type = "\xe9mail"; // émail encoded in the client's latin1 charset.
+            $id = $storage->insert('TestJob', $type, '{}', self::at(0), null, $policy, self::at(0));
+            self::assertSame(1, $this->storage->countByStatus('émail')['pending']);
+            self::assertSame([$id], array_column($storage->pending(10, $type, self::at(0)), 'id'));
+            self::assertSame(1, $storage->countByStatus($type)['pending']);
+            $job = $storage->claim($type, self::at(0), self::at(60));
             self::assertNotNull($job);
             self::assertTrue($storage->fail($job, JobStatus::Failed, 'error', self::at(1), null));
-            self::assertSame([$id], array_column($storage->failed(10, 'émail'), 'id'));
+            self::assertSame([$id], array_column($storage->failed(10, $type), 'id'));
         } finally {
             $connection->close();
         }
@@ -325,6 +328,31 @@ final class DbalJobStorageTest extends DatabaseTestCase
             $this->storage->claim(null, self::at(0), self::at(60));
         } finally {
             $this->connection->rollBack();
+        }
+    }
+
+    public function testReinstallingAnUpToDateSchemaKeepsTheProducerTransactionOpen(): void
+    {
+        $this->connection->beginTransaction();
+        $this->insert('email');
+        Schema::install($this->connection);
+        $this->connection->rollBack();
+        self::assertSame([], $this->ids());
+    }
+
+    public function testMySqlIndexRepairCannotCommitTheProducerTransaction(): void
+    {
+        $this->requireMySql();
+        $this->connection->executeStatement('DROP INDEX idx_status_finished ON jobs');
+        $this->connection->beginTransaction();
+        $this->insert('email');
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('autocommit');
+        try {
+            Schema::install($this->connection);
+        } finally {
+            $this->connection->rollBack();
+            self::assertSame([], $this->ids());
         }
     }
 

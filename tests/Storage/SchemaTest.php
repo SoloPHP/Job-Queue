@@ -64,6 +64,15 @@ final class SchemaTest extends TestCase
         ], array_slice($statements, 1));
     }
 
+    public function testSqliteFindsTheSameTableRegardlessOfCase(): void
+    {
+        $connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true]);
+        Schema::install($connection);
+        Schema::install($connection, 'Jobs');
+        Schema::migrate($connection, new RetryPolicy(), 'JOBS');
+        self::assertSame(self::V2_INDEXES, $this->indexColumns($connection));
+    }
+
     public function testPostgresInstallEmitsJsonbAndSchemaUniqueIndexNames(): void
     {
         $statements = $this->captureStatementsFor(PostgreSQLPlatform::class);
@@ -297,6 +306,7 @@ final class SchemaTest extends TestCase
         $platform = $this->createStub($platformClass);
         $platform->method('quoteSingleIdentifier')->willReturnCallback(static fn(string $name): string => $name);
         $connection = $this->createStub(Connection::class);
+        $connection->method('isAutoCommit')->willReturn(true);
         $connection->method('getDatabasePlatform')->willReturn($platform);
 
         $statements = [];
