@@ -326,7 +326,11 @@ final class DbalJobStorage implements JobStorageInterface
         // MySQL's default collation ignores case, accents and sometimes trailing spaces. The binary
         // comparison makes the match exact; the collated one keeps the column's index usable for order.
         // Casting the column, not only the value, stops the optimizer from merging the two equalities.
-        return ["{$column} = ? AND CAST({$column} AS BINARY) = CAST(? AS BINARY)", [$value, $value]];
+        // The value arrives in the connection charset: compare its bytes in the table's utf8mb4.
+        return [
+            "{$column} = ? AND CAST({$column} AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY)",
+            [$value, $value],
+        ];
     }
 
     private function release(

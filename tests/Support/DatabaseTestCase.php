@@ -7,6 +7,7 @@ namespace Solo\JobQueue\Tests\Support;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
+use InvalidArgumentException;
 use PHPUnit\Framework\TestCase;
 use Solo\JobQueue\Codec\ContainerJobCodec;
 use Solo\JobQueue\Storage\DbalJobStorage;
@@ -26,16 +27,7 @@ abstract class DatabaseTestCase extends TestCase
 
     protected function setUp(): void
     {
-        $driver = getenv('QUEUE_TEST_DRIVER') ?: 'pdo_sqlite';
-        $params = $driver === 'pdo_sqlite' ? ['driver' => $driver, 'memory' => true] : [
-            'driver' => $driver,
-            'host' => getenv('QUEUE_TEST_HOST') ?: '127.0.0.1',
-            'port' => (int) (getenv('QUEUE_TEST_PORT') ?: ($driver === 'pdo_pgsql' ? 5432 : 3306)),
-            'dbname' => getenv('QUEUE_TEST_DB') ?: 'queue_test',
-            'user' => getenv('QUEUE_TEST_USER') ?: 'root',
-            'password' => getenv('QUEUE_TEST_PASSWORD') ?: 'queue_test',
-        ];
-        $this->connection = DriverManager::getConnection($params);
+        $this->connection = DriverManager::getConnection(self::connectionParams());
         $this->connection->executeStatement('DROP TABLE IF EXISTS jobs');
         Schema::install($this->connection);
 
@@ -55,6 +47,31 @@ abstract class DatabaseTestCase extends TestCase
             }
         }
         parent::tearDown();
+    }
+
+    /**
+     * Parameters of the test database, for extra connections to it.
+     *
+     * @return array{driver: 'pdo_sqlite', memory: true}|array{driver: 'pdo_mysql'|'pdo_pgsql', host: string,
+     *     port: int, dbname: string, user: string, password: string}
+     */
+    protected static function connectionParams(): array
+    {
+        $driver = getenv('QUEUE_TEST_DRIVER') ?: 'pdo_sqlite';
+        if ($driver === 'pdo_sqlite') {
+            return ['driver' => $driver, 'memory' => true];
+        }
+        if ($driver !== 'pdo_mysql' && $driver !== 'pdo_pgsql') {
+            throw new InvalidArgumentException("Unsupported QUEUE_TEST_DRIVER {$driver}.");
+        }
+        return [
+            'driver' => $driver,
+            'host' => getenv('QUEUE_TEST_HOST') ?: '127.0.0.1',
+            'port' => (int) (getenv('QUEUE_TEST_PORT') ?: ($driver === 'pdo_pgsql' ? 5432 : 3306)),
+            'dbname' => getenv('QUEUE_TEST_DB') ?: 'queue_test',
+            'user' => getenv('QUEUE_TEST_USER') ?: 'root',
+            'password' => getenv('QUEUE_TEST_PASSWORD') ?: 'queue_test',
+        ];
     }
 
     protected function codec(): ContainerJobCodec

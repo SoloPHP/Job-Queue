@@ -16,7 +16,7 @@ A claim is one **attempt**. Claiming a ready job:
 
 - moves it from `pending` to `in_progress` and counts the attempt in `attempts`;
 - stores a random **token**, which only this attempt knows;
-- sets a **lease**: `lease_until` = now + `leaseDuration` seconds, 600 by default.
+- sets a **lease**: `lease_until` = now + `leaseDuration` seconds, 600 by default. Leases are stored in whole seconds, so a claim made partway through a second rounds up and never gets less than `leaseDuration`.
 
 The token is what acknowledges the attempt. Completing, failing and renewing a job are conditional updates on the job's ID **and** token, so an attempt that lost its job — because maintenance recovered it and another worker claimed it — cannot overwrite the new attempt's state.
 
@@ -80,7 +80,7 @@ foreach ($chunks as $chunk) {
 $queue->complete($claim);
 ```
 
-`renew()` sets the lease to now + `leaseDuration` and returns the claim with its new `leaseUntil`; the token stays the same. It never shortens a lease and never revives one that has ended.
+`renew()` sets the lease to now + `leaseDuration`, rounded up in the same way, and returns the claim with its new `leaseUntil`; the token stays the same. It never shortens a lease and never revives one that has ended.
 
 ## How Claims Work on Each Database
 

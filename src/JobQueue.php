@@ -175,7 +175,7 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
     public function claim(?string $type = null): ?ClaimedJob
     {
         $now = $this->clock->now();
-        return $this->storage->claim($type, $now, self::afterSeconds($now, $this->leaseDuration));
+        return $this->storage->claim($type, $now, $this->leaseDeadline($now));
     }
 
     /**
@@ -225,7 +225,7 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
     public function renew(ClaimedJob $job): ?ClaimedJob
     {
         $now = $this->clock->now();
-        $leaseUntil = self::afterSeconds($now, $this->leaseDuration);
+        $leaseUntil = $this->leaseDeadline($now);
         if (!$this->storage->renew($job, $now, $leaseUntil)) {
             return null;
         }
@@ -340,6 +340,13 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
     private static function deadlineReached(ClaimedJob $job, DateTimeImmutable $at): bool
     {
         return $job->expiresAt !== null && $at >= $job->expiresAt;
+    }
+
+    /** Storage keeps whole seconds, so a fractional start rounds up: no lease is shorter than leaseDuration. */
+    private function leaseDeadline(DateTimeImmutable $now): DateTimeImmutable
+    {
+        $partialSecond = $now->format('u') === '000000' ? 0 : 1;
+        return self::afterSeconds($now, $this->leaseDuration + $partialSecond);
     }
 
     /** Elapsed seconds at storage precision, independent of the clock's local time changes. */

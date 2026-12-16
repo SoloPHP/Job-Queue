@@ -4,9 +4,10 @@
 
 - MySQL and MariaDB now match queue types and claim tokens exactly, including case and trailing spaces. Use the same type spelling in workers and producers.
 - The queue checks the deadline again before starting a handler. Retry delays use elapsed seconds across daylight saving changes. A replacement deadline must be in a later second.
+- A lease that starts partway through a second rounds up, so it is never shorter than `leaseDuration`.
 - Workers check stop requests and limits again after maintenance and wake in time for scheduled maintenance when idle.
 - Maintenance and pruning retry reads interrupted by transient lock conflicts.
-- Bulk inserts keep one chunk of encoded jobs in memory. For faster pruning on existing version 2 tables, rerun `Schema::install()` to add the optional `(status, finished_at)` index.
+- Bulk inserts keep one chunk of encoded jobs in memory. For faster pruning on existing version 2 tables, rerun `Schema::install()` to add the optional `(status, finished_at)` index. On PostgreSQL, first create it with `CREATE INDEX CONCURRENTLY` as the schema documentation shows, because a plain build blocks writes.
 
 ## 2.0.0 — 2026-11-01
 

@@ -5,8 +5,12 @@ declare(strict_types=1);
 namespace Solo\JobQueue\Tests\Storage;
 
 use DateTimeImmutable;
+use Doctrine\DBAL\Configuration;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Exception\RetryableException;
+use Doctrine\DBAL\Logging\Middleware;
+use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
 use Doctrine\DBAL\Platforms\AbstractPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use InvalidArgumentException;
@@ -16,6 +20,7 @@ use Solo\JobQueue\JobStatus;
 use Solo\JobQueue\RetryPolicy;
 use Solo\JobQueue\Storage\DbalJobStorage;
 use Solo\JobQueue\Tests\Support\DatabaseTestCase;
+use Solo\JobQueue\Tests\Support\SpyLogger;
 
 final class DbalJobStorageTest extends DatabaseTestCase
 {
@@ -72,6 +77,52 @@ final class DbalJobStorageTest extends DatabaseTestCase
         self::assertFalse($this->storage->fail($wrong, JobStatus::Failed, 'late', self::at(1), null));
         self::assertFalse($this->storage->complete($wrong, self::at(1), true));
         self::assertTrue($this->storage->complete($job, self::at(1), false));
+    }
+
+    public function testMySqlMatchesNonAsciiTypesOverANonUtf8Connection(): void
+    {
+        $this->requireMySql();
+        $connection = DriverManager::getConnection(['charset' => 'latin1'] + self::connectionParams());
+        try {
+            $storage = new DbalJobStorage($connection);
+            $policy = new RetryPolicy(maxAttempts: 1);
+            $id = $storage->insert('TestJob', 'émail', '{}', self::at(0), null, $policy, self::at(0));
+            self::assertSame([$id], array_column($storage->pending(10, 'émail', self::at(0)), 'id'));
+            self::assertSame(1, $storage->countByStatus('émail')['pending']);
+            $job = $storage->claim('émail', self::at(0), self::at(60));
+            self::assertNotNull($job);
+            self::assertTrue($storage->fail($job, JobStatus::Failed, 'error', self::at(1), null));
+            self::assertSame([$id], array_column($storage->failed(10, 'émail'), 'id'));
+        } finally {
+            $connection->close();
+        }
+    }
+
+    public function testMySqlTypeFilterKeepsTheTypeIndexOrder(): void
+    {
+        $this->requireMySql();
+        $logger = new SpyLogger();
+        $connection = DriverManager::getConnection(
+            self::connectionParams(),
+            (new Configuration())->setMiddlewares([new Middleware($logger)]),
+        );
+        try {
+            (new DbalJobStorage($connection))->pending(1, 'email', self::at(0));
+            $selects = array_values(array_filter(
+                array_column($logger->records, 'context'),
+                static fn(array $context): bool => str_starts_with((string) ($context['sql'] ?? ''), 'SELECT id,'),
+            ));
+            self::assertCount(1, $selects);
+            // Forced onto the type index, a filter that cannot use the index order needs a filesort.
+            $index = ' FORCE INDEX (idx_type_status_scheduled)';
+            $sql = str_replace(' FROM `jobs` ', " FROM `jobs`{$index} ", $selects[0]['sql']);
+            self::assertNotSame($selects[0]['sql'], $sql);
+            $plan = $connection->fetchAssociative('EXPLAIN ' . $sql, array_values($selects[0]['params']));
+            self::assertIsArray($plan);
+            self::assertStringNotContainsString('filesort', (string) $plan['Extra']);
+        } finally {
+            $connection->close();
+        }
     }
 
     public function testAttemptCanBeAcknowledgedAfterItsLeaseUntilItIsReclaimed(): void
@@ -303,6 +354,13 @@ final class DbalJobStorageTest extends DatabaseTestCase
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessage('Unsupported database platform');
         $storage->countByStatus(null);
+    }
+
+    private function requireMySql(): void
+    {
+        if (!$this->connection->getDatabasePlatform() instanceof AbstractMySQLPlatform) {
+            $this->markTestSkipped('MySQL and MariaDB collation behavior');
+        }
     }
 
     private static function at(int $seconds): DateTimeImmutable

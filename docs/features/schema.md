@@ -46,6 +46,14 @@ Every time is a UTC `DATETIME`, or `TIMESTAMP` without time zone on PostgreSQL. 
 
 For an existing version 2 table, rerun `Schema::install()` to add the pruning index. The queue also works without it.
 
+MySQL and MariaDB build the index while writes continue. PostgreSQL's plain `CREATE INDEX` blocks writes to the table until the build finishes, which stalls producers and workers on a large table. Create the index first without blocking writes, then run `install()`, which keeps an index that already has the right name and columns:
+
+```sql
+CREATE INDEX CONCURRENTLY idx_jobs_status_finished ON jobs (status, finished_at);
+```
+
+Replace `jobs` with your table name in both places, in lower case; PostgreSQL cuts index names at 63 characters. On SQLite, writers wait until the index is built.
+
 ## Table Names
 
 A table name matches `[a-zA-Z_][a-zA-Z0-9_]*`; anything else throws `InvalidArgumentException`. The name is quoted in SQL.

@@ -380,6 +380,20 @@ final class JobQueueTest extends DatabaseTestCase
         $this->assertNull($this->queue->renew($claim));
     }
 
+    public function testLeaseStartedWithinASecondIsNeverShorterThanItsDuration(): void
+    {
+        $this->clock = new FrozenClock(new DateTimeImmutable('2030-01-01 00:00:00.950 UTC'));
+        $queue = new JobQueue($this->storage, $this->codec(), leaseDuration: 1, clock: $this->clock);
+        $queue->push(new SimpleJob('A'));
+        $claim = $queue->claim();
+        $this->assertNotNull($claim);
+        $this->assertEquals(new DateTimeImmutable('2030-01-01 00:00:02 UTC'), $claim->leaseUntil);
+        $this->clock->advance(1);
+        $renewed = $queue->renew($claim);
+        $this->assertNotNull($renewed);
+        $this->assertEquals(new DateTimeImmutable('2030-01-01 00:00:03 UTC'), $renewed->leaseUntil);
+    }
+
     public function testLateAcknowledgementIsAcceptedUntilMaintenanceReclaimsTheJob(): void
     {
         $this->queue->push(new SimpleJob('A'));
