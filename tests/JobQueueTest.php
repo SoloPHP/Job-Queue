@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Solo\JobQueue\Tests;
 
 use DateTimeImmutable;
+use DateTimeZone;
 use InvalidArgumentException;
 use RuntimeException;
 use Solo\Contracts\JobQueue\JobInterface;
@@ -12,7 +13,7 @@ use Solo\Contracts\JobQueue\JobQueueListener;
 use Solo\JobQueue\{ClaimedJob, JobQueue, JobStatus, RetryPolicy};
 use Solo\JobQueue\Codec\JobCodecInterface;
 use Solo\JobQueue\Storage\JobStorageInterface;
-use Solo\JobQueue\Tests\Fixtures\{FailingJob, SimpleJob, UnstorableErrorJob};
+use Solo\JobQueue\Tests\Fixtures\{FailingJob, JobWithoutFactory, SimpleJob, UnstorableErrorJob};
 use Solo\JobQueue\Tests\Support\{CallbackCodec, DatabaseTestCase, FrozenClock, RecordingListener};
 use Throwable;
 
@@ -56,6 +57,50 @@ final class JobQueueTest extends DatabaseTestCase
         );
         $this->assertSame(1, $this->queue->processJobs(10, 'webhook'));
         $this->assertSame(['email', 'webhook'], $this->recorder->items);
+    }
+
+    public function testTypeFiltersDistinguishCaseAndTrailingSpaces(): void
+    {
+        $queue = $this->queue(new RetryPolicy(maxAttempts: 1));
+        $queue->push(new FailingJob('uppercase'), 'Email');
+        $queue->push(new FailingJob('space'), 'email ');
+        $id = $queue->push(new FailingJob('lowercase'), 'email');
+
+        $this->assertSame(1, $queue->getStats('email')['pending']);
+        $this->assertSame([$id], array_column($queue->getPendingJobs(type: 'email'), 'id'));
+        $this->assertSame(1, $queue->processJobs(type: 'email'));
+        $this->assertSame(2, $queue->processJobs());
+        $this->assertSame([$id], array_column($queue->getFailedJobs(type: 'email'), 'id'));
+    }
+
+    public function testPushManyKeepsOnlyCompleteChunksOnEncodingFailure(): void
+    {
+        $jobs = array_fill(0, 1001, new SimpleJob('batch'));
+        $jobs[] = new JobWithoutFactory();
+        try {
+            $this->queue->pushMany($jobs, 'bulk');
+            $this->fail('The last job cannot be encoded');
+        } catch (InvalidArgumentException) {
+            $this->assertSame(1000, $this->queue->getStats('bulk')['pending']);
+        }
+    }
+
+    public function testPushManyPreservesOrderAndScheduleAcrossChunks(): void
+    {
+        $jobs = array_fill(0, 1000, new SimpleJob('first chunk'));
+        $jobs[] = new SimpleJob('last');
+        $scheduled = $this->clock->now()->modify('+10 seconds');
+        $expires = $scheduled->modify('+1 minute');
+        $this->assertSame(1001, $this->queue->pushMany($jobs, 'bulk', $scheduled, $expires));
+        $this->assertSame([], $this->queue->getPendingJobs(type: 'bulk'));
+        $this->clock->advance(10);
+        $records = $this->queue->getPendingJobs(1001, 'bulk');
+        $this->assertCount(1001, $records);
+        $this->assertEquals($scheduled, $records[1000]->scheduledAt);
+        $this->assertEquals($expires, $records[1000]->expiresAt);
+        $this->codec()->decode($records[999]->payload)->handle();
+        $this->codec()->decode($records[1000]->payload)->handle();
+        $this->assertSame(['first chunk', 'last'], $this->recorder->items);
     }
 
     public function testInspectionReturnsTypedRecords(): void
@@ -127,6 +172,30 @@ final class JobQueueTest extends DatabaseTestCase
         $this->assertFalse($queue->retry($id));
         $this->assertSame(0, $queue->getStats()['pending']);
         $this->assertTrue($queue->retry($id, $this->clock->now()->modify('+1 hour')));
+    }
+
+    public function testRetryRejectsDeadlineThatRoundsDownToNowInStorage(): void
+    {
+        $now = $this->clock->now();
+        $id = $this->queue->push(new SimpleJob('expired'), expiresAt: $now);
+        $this->queue->maintain();
+        $this->assertFalse($this->queue->retry($id, $now->modify('+500 milliseconds')));
+        $this->assertSame(1, $this->queue->getStats()['expired']);
+        $this->assertTrue($this->queue->retry($id, $now->modify('+1 second')));
+        $this->assertTrue($this->queue->processNext());
+    }
+
+    public function testBackoffUsesElapsedSecondsAcrossDaylightSavingTimeChange(): void
+    {
+        $now = new DateTimeImmutable('2025-10-26 00:59:55 UTC');
+        $clock = new FrozenClock($now->setTimezone(new DateTimeZone('Europe/Berlin')));
+        $queue = new JobQueue($this->storage, $this->codec(), retry: new RetryPolicy(baseDelay: 10), clock: $clock);
+        $queue->push(new FailingJob('retry'), expiresAt: $now->modify('+20 seconds'));
+        $this->assertTrue($queue->processNext());
+        $this->assertSame(1, $queue->getStats()['pending']);
+        $this->assertSame([], $this->storage->pending(1, null, $now->modify('+9 seconds')));
+        $due = $now->modify('+10 seconds');
+        $this->assertEquals($due, $this->storage->pending(1, null, $due)[0]->scheduledAt);
     }
 
     public function testRetryThatWouldMissTheDeadlineExpiresImmediately(): void
@@ -407,6 +476,31 @@ final class JobQueueTest extends DatabaseTestCase
                 'error' => 'Lease expired before execution started',
             ],
         ], $events->events);
+    }
+
+    public function testDeadlineReachedDuringOnClaimedPreventsStartingTheHandler(): void
+    {
+        $listener = $this->createMock(JobQueueListener::class);
+        $listener->expects($this->once())->method('onClaimed')->willReturnCallback(function (): void {
+            $this->clock->advance(5);
+        });
+        $queue = $this->queue(listener: $listener);
+        $id = $queue->push(new SimpleJob('too late'), expiresAt: $this->clock->now()->modify('+5 seconds'));
+        $listener->expects($this->once())->method('onFailed')->with($id, 'Job execution deadline passed', true);
+        $this->assertTrue($queue->processNext());
+        $this->assertSame([], $this->recorder->items);
+        $this->assertSame(1, $queue->getStats()['expired']);
+    }
+
+    public function testHandlerStartedBeforeDeadlineCanStillCompleteAfterIt(): void
+    {
+        $codec = new CallbackCodec(function (): void {
+            $this->clock->advance(5);
+        });
+        $queue = new JobQueue($this->storage, $codec, clock: $this->clock);
+        $queue->push(new SimpleJob('on time'), expiresAt: $this->clock->now()->modify('+5 seconds'));
+        $this->assertTrue($queue->processNext());
+        $this->assertSame(1, $queue->getStats()['completed']);
     }
 
     public function testCustomCodecCannotPersistNonJsonPayloadOnAnyDatabase(): void

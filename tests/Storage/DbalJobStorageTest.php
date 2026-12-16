@@ -6,7 +6,9 @@ namespace Solo\JobQueue\Tests\Storage;
 
 use DateTimeImmutable;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Exception\RetryableException;
 use Doctrine\DBAL\Platforms\AbstractPlatform;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use InvalidArgumentException;
 use RuntimeException;
 use Solo\JobQueue\ClaimedJob;
@@ -51,6 +53,25 @@ final class DbalJobStorageTest extends DatabaseTestCase
         self::assertTrue($this->storage->complete($new, self::at(12), false));
         self::assertFalse($this->storage->fail($new, JobStatus::Failed, 'late', self::at(13), null));
         self::assertSame('completed', $this->jobStatus($id));
+    }
+
+    public function testOwnershipRequiresTheExactToken(): void
+    {
+        $this->insert('email');
+        $job = $this->claim('email');
+        $wrong = new ClaimedJob(
+            $job->id,
+            $job->name,
+            $job->payload,
+            $job->attempt,
+            $job->token . ' ',
+            $job->leaseUntil,
+            $job->retryPolicy,
+        );
+        self::assertFalse($this->storage->renew($wrong, self::at(1), self::at(70)));
+        self::assertFalse($this->storage->fail($wrong, JobStatus::Failed, 'late', self::at(1), null));
+        self::assertFalse($this->storage->complete($wrong, self::at(1), true));
+        self::assertTrue($this->storage->complete($job, self::at(1), false));
     }
 
     public function testAttemptCanBeAcknowledgedAfterItsLeaseUntilItIsReclaimed(): void
@@ -212,6 +233,36 @@ final class DbalJobStorageTest extends DatabaseTestCase
     {
         $this->expectException(InvalidArgumentException::class);
         $this->storage->claim(null, self::at(0), self::at(0));
+    }
+
+    public function testLeaseMustStillBeInTheFutureAtStoragePrecision(): void
+    {
+        $this->insert('email');
+        $now = self::at(0);
+        $this->expectException(InvalidArgumentException::class);
+        $this->storage->claim('email', $now, $now->modify('+500 milliseconds'));
+    }
+
+    public function testMaintenanceAndPruneRetryReadsAfterLockConflicts(): void
+    {
+        $connection = $this->createMock(Connection::class);
+        $connection->method('isAutoCommit')->willReturn(true);
+        $connection->method('getDatabasePlatform')->willReturn(new SQLitePlatform());
+        foreach (['fetchAllAssociative', 'fetchFirstColumn'] as $method) {
+            $connection->expects($this->exactly(2))->method($method)
+                ->willReturnCallback(static function (): array {
+                    static $first = true;
+                    if ($first) {
+                        $first = false;
+                        throw new class extends RuntimeException implements RetryableException {
+                        };
+                    }
+                    return [];
+                });
+        }
+        $storage = new DbalJobStorage($connection);
+        self::assertSame([], $storage->expiredLeases(self::at(0), 10));
+        self::assertSame(0, $storage->prune(self::at(0), [JobStatus::Completed]));
     }
 
     public function testProducerCanJoinATransactionButConsumerCannot(): void

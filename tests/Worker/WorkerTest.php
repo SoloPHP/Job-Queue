@@ -58,6 +58,51 @@ final class WorkerTest extends TestCase
         (new Worker(queue: $processor, limits: new WorkerLimits(maxJobs: 3), maintenanceInterval: null))->run();
     }
 
+    public function testStopDuringMaintenancePreventsAnotherClaim(): void
+    {
+        $processor = $this->createMock(JobProcessorInterface::class);
+        $worker = new Worker(queue: $processor);
+        $processor->expects($this->once())->method('maintain')
+            ->willReturnCallback(static function () use ($worker): array {
+                $worker->stop();
+                return ['requeued' => 0, 'failed' => 0, 'expired' => 0];
+            });
+        $processor->expects($this->never())->method('processNext');
+        $worker->run();
+    }
+
+    public function testRuntimeLimitReachedDuringMaintenancePreventsAnotherClaim(): void
+    {
+        $processor = $this->createMock(JobProcessorInterface::class);
+        $processor->expects($this->once())->method('maintain')->willReturnCallback(static function (): array {
+            sleep(1);
+            return ['requeued' => 0, 'failed' => 0, 'expired' => 0];
+        });
+        $processor->expects($this->never())->method('processNext');
+        (new Worker(queue: $processor, limits: new WorkerLimits(maxRuntime: 1)))->run();
+    }
+
+    public function testIdleSleepDoesNotDelayScheduledMaintenance(): void
+    {
+        $processor = $this->createMock(JobProcessorInterface::class);
+        $worker = new Worker(
+            queue: $processor,
+            sleepWhenEmpty: 10,
+            limits: new WorkerLimits(maxRuntime: 3),
+            maintenanceInterval: 1,
+        );
+        $runs = 0;
+        $processor->expects($this->exactly(2))->method('maintain')
+            ->willReturnCallback(static function () use ($worker, &$runs): array {
+                if (++$runs === 2) {
+                    $worker->stop();
+                }
+                return ['requeued' => 0, 'failed' => 0, 'expired' => 0];
+            });
+        $processor->expects($this->once())->method('processNext')->willReturn(false);
+        $worker->run();
+    }
+
     public function testWorkerStopsAfterMaxRuntime(): void
     {
         $processor = $this->createMock(JobProcessorInterface::class);

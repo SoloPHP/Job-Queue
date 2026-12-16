@@ -23,6 +23,7 @@ final class SchemaTest extends TestCase
     private const V2_INDEXES = [
         'idx_jobs_lease_until' => ['lease_until'],
         'idx_jobs_status_expires' => ['status', 'expires_at'],
+        'idx_jobs_status_finished' => ['status', 'finished_at'],
         'idx_jobs_status_scheduled' => ['status', 'scheduled_at', 'id'],
         'idx_jobs_type_status_scheduled' => ['type', 'status', 'scheduled_at', 'id'],
     ];
@@ -48,7 +49,7 @@ final class SchemaTest extends TestCase
     {
         $statements = $this->captureStatementsFor(AbstractMySQLPlatform::class);
 
-        $this->assertCount(5, $statements);
+        $this->assertCount(6, $statements);
         $this->assertStringContainsString('ENGINE=InnoDB', $statements[0]);
         $this->assertStringContainsString('CHARSET=utf8mb4', $statements[0]);
         $this->assertStringContainsString('payload JSON NOT NULL', $statements[0]);
@@ -58,6 +59,7 @@ final class SchemaTest extends TestCase
             'CREATE INDEX idx_status_scheduled ON jobs (status, scheduled_at, id)',
             'CREATE INDEX idx_type_status_scheduled ON jobs (type, status, scheduled_at, id)',
             'CREATE INDEX idx_status_expires ON jobs (status, expires_at)',
+            'CREATE INDEX idx_status_finished ON jobs (status, finished_at)',
             'CREATE INDEX idx_lease_until ON jobs (lease_until)',
         ], array_slice($statements, 1));
     }
@@ -66,7 +68,7 @@ final class SchemaTest extends TestCase
     {
         $statements = $this->captureStatementsFor(PostgreSQLPlatform::class);
 
-        $this->assertCount(5, $statements);
+        $this->assertCount(6, $statements);
         $this->assertStringContainsString('BIGSERIAL', $statements[0]);
         $this->assertStringContainsString('JSONB NOT NULL', $statements[0]);
         $this->assertStringContainsString('finished_at TIMESTAMP NULL', $statements[0]);
@@ -74,6 +76,7 @@ final class SchemaTest extends TestCase
             'CREATE INDEX idx_jobs_status_scheduled ON jobs (status, scheduled_at, id)',
             'CREATE INDEX idx_jobs_type_status_scheduled ON jobs (type, status, scheduled_at, id)',
             'CREATE INDEX idx_jobs_status_expires ON jobs (status, expires_at)',
+            'CREATE INDEX idx_jobs_status_finished ON jobs (status, finished_at)',
             'CREATE INDEX idx_jobs_lease_until ON jobs (lease_until)',
         ], array_slice($statements, 1));
     }
@@ -111,6 +114,12 @@ final class SchemaTest extends TestCase
         Schema::install($connection);
     }
 
+    public function testTableNameCannotEndInANewline(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        Schema::assertValidTableName("jobs\n");
+    }
+
     public function testInstallRebuildsAnIndexWhoseColumnsDrifted(): void
     {
         $connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true]);
@@ -123,10 +132,26 @@ final class SchemaTest extends TestCase
         $this->assertSame(self::V2_INDEXES, $this->indexColumns($connection));
     }
 
+    public function testInstallAddsPruningIndexToAnExistingV2Table(): void
+    {
+        $connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true]);
+        Schema::install($connection);
+        $connection->executeStatement('DROP INDEX idx_jobs_status_finished');
+        $now = new DateTimeImmutable('2030-01-01 UTC');
+        $storage = new DbalJobStorage($connection);
+        $id = $storage->insert('job', 'test', '{}', $now, null, new RetryPolicy(), $now);
+
+        Schema::install($connection);
+
+        $this->assertSame(self::V2_INDEXES, $this->indexColumns($connection));
+        $this->assertSame($id, $storage->pending(1, 'test', $now)[0]->id);
+    }
+
     public function testInstallRequiresMigrationForATableWithoutFinishTimes(): void
     {
         $connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true]);
         Schema::install($connection);
+        $connection->executeStatement('DROP INDEX idx_jobs_status_finished');
         $connection->executeStatement('ALTER TABLE jobs DROP COLUMN finished_at');
         try {
             Schema::install($connection);

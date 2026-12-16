@@ -16,7 +16,7 @@ use Solo\JobQueue\RetryPolicy;
 /** Creates v2 tables and explicitly migrates stopped v1 queues. */
 final class Schema
 {
-    private const TABLE_NAME_PATTERN = '/^[a-zA-Z_][a-zA-Z0-9_]*$/';
+    private const TABLE_NAME_PATTERN = '/^[a-zA-Z_][a-zA-Z0-9_]*\z/';
     private const REQUIRED_COLUMNS = [
         'attempts', 'claim_token', 'lease_until', 'max_attempts', 'base_delay', 'max_delay', 'finished_at',
     ];
@@ -29,6 +29,7 @@ final class Schema
         'status_scheduled' => ['status', 'scheduled_at', 'id'],
         'type_status_scheduled' => ['type', 'status', 'scheduled_at', 'id'],
         'status_expires' => ['status', 'expires_at'],
+        'status_finished' => ['status', 'finished_at'],
         'lease_until' => ['lease_until'],
     ];
 

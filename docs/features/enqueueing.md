@@ -21,7 +21,7 @@ $queue->push(
 | `scheduledAt` | now | The earliest time the job may run |
 | `expiresAt` | `null` | The [deadline](/features/retries#deadlines) after which it no longer runs |
 
-Dates may be in any timezone; the queue stores them in UTC. The queue's [retry policy](/features/retries) is stored with the job at the same time, so a later change to the queue's configuration does not affect jobs already enqueued.
+Dates may be in any timezone. The queue stores them in UTC with whole-second precision, discarding fractional seconds. It saves the [retry policy](/features/retries) with the job, so later configuration changes do not affect jobs already enqueued.
 
 ## pushMany()
 
@@ -35,7 +35,7 @@ All the jobs share the type, schedule and deadline. They are written in multi-ro
 
 ## Types
 
-A type partitions the queue:
+Types partition the queue. Filters match the exact type, including case and trailing spaces. For example, a worker for `email` leaves `Email` jobs in the queue.
 
 - a [worker](/features/worker) or `processJobs($limit, $type)` can run one type only, so slow jobs cannot hold up urgent ones;
 - [`getStats($type)`](/features/maintenance#statistics) counts one type, which is how you follow a batch.

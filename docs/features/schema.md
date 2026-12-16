@@ -41,7 +41,10 @@ Every time is a UTC `DATETIME`, or `TIMESTAMP` without time zone on PostgreSQL. 
 | `(status, scheduled_at, id)` | Claims and the list of ready jobs |
 | `(type, status, scheduled_at, id)` | Claims and statistics for one type |
 | `(status, expires_at)` | Expiring overdue jobs |
+| `(status, finished_at)` | Selecting finished jobs for each batch of `prune()` |
 | `(lease_until)` | Finding abandoned attempts |
+
+For an existing version 2 table, rerun `Schema::install()` to add the pruning index. The queue also works without it.
 
 ## Table Names
 

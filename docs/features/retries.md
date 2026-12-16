@@ -33,7 +33,7 @@ After a failed attempt the job waits `baseDelay`, then twice as long after each 
 | 3rd | `failed` | retry in 20 s |
 | 6th | — | `failed` |
 
-A zero `baseDelay` or `maxDelay` retries immediately.
+A zero `baseDelay` or `maxDelay` retries immediately. Delays count elapsed seconds even when the clock's timezone switches to or from daylight saving time.
 
 ## After a Failure
 
@@ -66,7 +66,7 @@ $queue->retry($id, expiresAt: new DateTimeImmutable('+1 day')); // a failed or e
 `retry()` makes a job `pending` and due now, clears its error and finish time, and resets its attempts to zero, so it gets its full budget again under the policy saved with it. It returns `true` when it requeued the job and `false` otherwise:
 
 - without `expiresAt` it requeues only a `failed` job, and only when its deadline, if any, has not passed: a pending job with a deadline in the past could never run;
-- with `expiresAt` it also requeues an `expired` job and sets the new deadline, which must be in the future;
+- with `expiresAt` it also requeues an `expired` job and sets the new deadline. Its UTC second must be later than the current second.
 - a `pending`, `in_progress` or `completed` job is never touched.
 
 A requeued job is logged as `Job re-queued` at `info`.

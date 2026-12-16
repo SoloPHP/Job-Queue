@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- MySQL and MariaDB now match queue types and claim tokens exactly, including case and trailing spaces. Use the same type spelling in workers and producers.
+- The queue checks the deadline again before starting a handler. Retry delays use elapsed seconds across daylight saving changes. A replacement deadline must be in a later second.
+- Workers check stop requests and limits again after maintenance and wake in time for scheduled maintenance when idle.
+- Maintenance and pruning retry reads interrupted by transient lock conflicts.
+- Bulk inserts keep one chunk of encoded jobs in memory. For faster pruning on existing version 2 tables, rerun `Schema::install()` to add the optional `(status, finished_at)` index.
+
 ## 2.0.0 — 2026-11-01
 
 A rewrite with a new schema and execution API. Read [UPGRADING.md](UPGRADING.md) before upgrading.

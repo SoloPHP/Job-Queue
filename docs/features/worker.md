@@ -33,9 +33,9 @@ Pass the options by name: the second constructor parameter is `type`.
 Until it is stopped, the worker repeats:
 
 1. Stop if a limit has been reached.
-2. Run maintenance if it is due.
+2. Run maintenance if it is due, then check stop requests and limits again before taking a job.
 3. Claim and run one job with `processNext()`.
-4. If no job was ready, sleep for `sleepWhenEmpty` seconds, shortened to the runtime left under `maxRuntime`.
+4. If no job was ready, sleep for up to `sleepWhenEmpty` seconds. Wake sooner if the runtime limit or the next scheduled maintenance run is due.
 
 Keep `sleepWhenEmpty` at one second or more in production: zero turns an empty queue into a busy loop of queries.
 
@@ -67,7 +67,7 @@ With `pcntl` loaded and `handleSignals` on, SIGTERM and SIGINT ask the worker to
 
 The worker runs [`maintain()`](/features/maintenance#maintain) when it starts and then every `maintenanceInterval` seconds, measured with a monotonic clock:
 
-- `0` runs maintenance before every job;
+- `0` runs maintenance before every poll and keeps the idle sleep when the queue is empty.
 - `null` never runs it: use that when a cron job calls `$queue->maintain()` instead.
 
 Maintenance is safe to run from many workers at once, but one run a minute is enough for most queues.

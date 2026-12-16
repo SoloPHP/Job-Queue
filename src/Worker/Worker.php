@@ -61,30 +61,22 @@ final class Worker
                 'maintenance_interval' => $this->maintenanceInterval,
             ]);
 
-            while (!$this->shouldStop) {
-                $reason = $this->limits->reachedReason($totalProcessed, self::secondsSince($startedAt));
-                if ($reason !== null) {
-                    $this->logger?->info('Worker stopping', ['reason' => $reason, 'processed' => $totalProcessed]);
-                    break;
-                }
-
+            while ($this->canContinue($totalProcessed, $startedAt)) {
                 if (
                     $this->maintenanceInterval !== null
                     && ($maintainedAt === null || self::secondsSince($maintainedAt) >= $this->maintenanceInterval)
                 ) {
                     $this->queue->maintain();
                     $maintainedAt = hrtime(true);
+                    if (!$this->canContinue($totalProcessed, $startedAt)) {
+                        break;
+                    }
                 }
 
                 if ($this->queue->processNext($this->type)) {
                     ++$totalProcessed;
-                } elseif (!$this->stopRequested()) {
-                    $sleepSeconds = $this->sleepWhenEmpty;
-                    if ($this->limits->maxRuntime > 0) {
-                        $remaining = $this->limits->maxRuntime - (int) self::secondsSince($startedAt);
-                        $sleepSeconds = min($sleepSeconds, max(0, $remaining));
-                    }
-                    sleep($sleepSeconds);
+                } else {
+                    $this->sleepWhenIdle($startedAt, $maintainedAt);
                 }
             }
 
@@ -106,10 +98,34 @@ final class Worker
         $this->shouldStop = true;
     }
 
-    /** Signal handlers and processor callbacks may call stop() while a job runs. */
-    private function stopRequested(): bool
+    /** @phpstan-impure Time, allocated memory and stop requests can change during maintenance. */
+    private function canContinue(int $processed, int|float $startedAt): bool
     {
-        return $this->shouldStop;
+        if ($this->shouldStop) {
+            return false;
+        }
+        $reason = $this->limits->reachedReason($processed, self::secondsSince($startedAt));
+        if ($reason === null) {
+            return true;
+        }
+        $this->logger?->info('Worker stopping', ['reason' => $reason, 'processed' => $processed]);
+        return false;
+    }
+
+    private function sleepWhenIdle(int|float $startedAt, int|float|null $maintainedAt): void
+    {
+        $seconds = $this->sleepWhenEmpty;
+        if ($this->limits->maxRuntime > 0) {
+            $seconds = min($seconds, $this->limits->maxRuntime - self::secondsSince($startedAt));
+        }
+        // Zero means maintenance on each poll, without disabling the configured idle sleep.
+        if ($maintainedAt !== null && $this->maintenanceInterval > 0) {
+            $seconds = min($seconds, $this->maintenanceInterval - self::secondsSince($maintainedAt));
+        }
+        if ($seconds > 0 && !$this->shouldStop) {
+            $whole = (int) $seconds;
+            time_nanosleep($whole, (int) (($seconds - $whole) * 1_000_000_000));
+        }
     }
 
     /** Monotonic, so wall-clock changes cannot shorten or extend limits and intervals. */

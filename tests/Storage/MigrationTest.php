@@ -180,6 +180,7 @@ final class MigrationTest extends DatabaseTestCase
             'status_scheduled' => ['status', 'scheduled_at', 'id'],
             'type_status_scheduled' => ['type', 'status', 'scheduled_at', 'id'],
             'status_expires' => ['status', 'expires_at'],
+            'status_finished' => ['status', 'finished_at'],
             'lease_until' => ['lease_until'],
         ];
         foreach ($expected as $suffix => $columns) {

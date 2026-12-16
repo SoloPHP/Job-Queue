@@ -92,8 +92,12 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
         $now = $this->clock->now();
         $type ??= self::DEFAULT_TYPE;
         $total = 0;
-        foreach (array_chunk($jobs, self::PUSH_MANY_CHUNK) as $chunk) {
-            $rows = array_map(fn(JobInterface $job): array => [$job::class, $this->encode($job)], $chunk);
+        for ($offset = 0; $offset < count($jobs); $offset += self::PUSH_MANY_CHUNK) {
+            // Release the previous payloads before encoding the next chunk.
+            $rows = [];
+            foreach (array_slice($jobs, $offset, self::PUSH_MANY_CHUNK) as $job) {
+                $rows[] = [$job::class, $this->encode($job)];
+            }
             $total += $this->storage->insertMany($rows, $type, $scheduledAt ?? $now, $expiresAt, $this->retry, $now);
         }
         if ($total > 0) {
@@ -171,7 +175,7 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
     public function claim(?string $type = null): ?ClaimedJob
     {
         $now = $this->clock->now();
-        return $this->storage->claim($type, $now, $this->leaseDeadline($now));
+        return $this->storage->claim($type, $now, self::afterSeconds($now, $this->leaseDuration));
     }
 
     /**
@@ -221,7 +225,7 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
     public function renew(ClaimedJob $job): ?ClaimedJob
     {
         $now = $this->clock->now();
-        $leaseUntil = $this->leaseDeadline($now);
+        $leaseUntil = self::afterSeconds($now, $this->leaseDuration);
         if (!$this->storage->renew($job, $now, $leaseUntil)) {
             return null;
         }
@@ -232,7 +236,7 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
     public function retry(int $jobId, ?DateTimeImmutable $expiresAt = null): bool
     {
         $now = $this->clock->now();
-        if ($expiresAt !== null && $expiresAt <= $now) {
+        if ($expiresAt !== null && $expiresAt->getTimestamp() <= $now->getTimestamp()) {
             return false;
         }
         if (!$this->storage->retry($jobId, $now, $expiresAt)) {
@@ -293,9 +297,14 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
         }
         $this->log('info', 'Running job', ['id' => $job->id, 'class' => $instance::class]);
         $this->listener?->onClaimed($job->id, $instance::class);
-        // Starting after the lease ended would race with maintenance handing the job to another worker.
-        if ($this->clock->now() >= $job->leaseUntil) {
+        // Decoding and observers can use up the lease or the time left to start the job.
+        $now = $this->clock->now();
+        if ($now >= $job->leaseUntil) {
             $this->fail($job, 'Lease expired before execution started');
+            return;
+        }
+        if ($job->expiresAt !== null && $now >= $job->expiresAt) {
+            $this->fail($job, self::DEADLINE_PASSED);
             return;
         }
         try {
@@ -320,7 +329,7 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
         if ($job->attempt >= $job->retryPolicy->maxAttempts) {
             return [JobStatus::Failed, null];
         }
-        $runAt = $now->modify('+' . $job->retryPolicy->backoffSeconds($job->attempt) . ' seconds');
+        $runAt = self::afterSeconds($now, $job->retryPolicy->backoffSeconds($job->attempt));
         // A retry due at or after the deadline could never run.
         if ($job->expiresAt !== null && $runAt >= $job->expiresAt) {
             return [JobStatus::Expired, null];
@@ -328,10 +337,10 @@ final readonly class JobQueue implements JobProducerInterface, JobProcessorInter
         return [JobStatus::Pending, $runAt];
     }
 
-    /** Whole seconds, matching the stored precision. */
-    private function leaseDeadline(DateTimeImmutable $now): DateTimeImmutable
+    /** Elapsed seconds at storage precision, independent of the clock's local time changes. */
+    private static function afterSeconds(DateTimeImmutable $now, int $seconds): DateTimeImmutable
     {
-        return new DateTimeImmutable('@' . ($now->getTimestamp() + $this->leaseDuration));
+        return new DateTimeImmutable('@' . ($now->getTimestamp() + $seconds));
     }
 
     private function encode(JobInterface $job): string

@@ -28,7 +28,7 @@ A job is ready when it is `pending`, `scheduled_at` has come, its deadline, if a
 
 1. The codec [decodes](/features/jobs#when-decoding-fails) the payload. If that fails, the attempt fails with the exception.
 2. `Running job` is logged and the listener's `onClaimed()` is called.
-3. If the lease has already ended — a slow decode or listener used it up — the attempt fails with `Lease expired before execution started`, and `handle()` is not called: maintenance may already have given the job to another worker.
+3. The queue checks the lease and deadline again after decoding and notification. If the lease ended, the attempt fails with `Lease expired before execution started`. If the deadline passed while the lease is still valid, the job expires with `Job execution deadline passed`. In both cases the queue skips `handle()`.
 4. `handle()` runs, outside any transaction.
 5. On success the attempt is completed; on an exception it fails, and the [retry policy](/features/retries) decides what happens next.
 
